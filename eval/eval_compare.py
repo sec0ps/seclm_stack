@@ -4,10 +4,7 @@
 Both models answer every eval prompt through Ollama's OpenAI-compatible API. Each answer
 gets automatic checks, and every pair is written to a markdown file for side-by-side review.
 
-Checks
-  gov: required section headings present; NIST SP 800-53 IDs cited that do not exist in
-       the split catalog (hallucinated controls); [VERIFY] markers used.
-  dev: every ```python block compiles; ruff findings; bandit medium/high findings.
+Checks: every ```python block compiles; ruff findings; bandit medium/high findings.
 """
 from __future__ import annotations
 
@@ -21,26 +18,8 @@ from pathlib import Path
 
 from openai import OpenAI
 
-GOV_SECTIONS = ["purpose", "scope", "roles", "exceptions", "enforcement", "revision history"]
-NIST_ID = re.compile(r"\b(AC|AT|AU|CA|CM|CP|IA|IR|MA|MP|PE|PL|PM|PS|PT|RA|SA|SC|SI|SR)-(\d{1,2})(?:\((\d{1,2})\))?")
 PY_BLOCK = re.compile(r"```python\n(.*?)```", re.S)
 THINK = re.compile(r"<think>.*?</think>", re.S)
-
-
-def known_controls(catalog_dir: Path) -> set[str]:
-    return {p.stem for p in catalog_dir.glob("*.md")}  # AC-2, AC-2_4, ...
-
-
-def check_gov(text: str, known: set[str]) -> dict:
-    low = text.lower()
-    cited = {f"{f}-{int(n)}" + (f"_{int(e)}" if e else "") for f, n, e in NIST_ID.findall(text)}
-    bad = sorted(c for c in cited if known and c not in known)
-    return {
-        "missing_sections": [s for s in GOV_SECTIONS if s not in low],
-        "nist_cited": len(cited),
-        "nist_nonexistent": bad,
-        "verify_markers": text.count("[VERIFY]"),
-    }
 
 
 def run(cmd: list[str], cwd: Path) -> str:
@@ -81,21 +60,17 @@ def ask(client: OpenAI, model: str, messages: list[dict]) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--eval", type=Path, required=True, help="eval JSONL, e.g. data/jsonl/gov.eval.jsonl")
-    ap.add_argument("--kind", choices=["gov", "dev"], required=True)
+    ap.add_argument("--eval", type=Path, required=True, help="eval JSONL, e.g. data/jsonl/dev.eval.jsonl")
     ap.add_argument("--base", required=True, help="Ollama model, e.g. sec-dev")
     ap.add_argument("--tuned", required=True, help="Ollama model, e.g. sec-dev-ft")
-    ap.add_argument("--catalog", type=Path, default=Path("data/raw/nist-800-53"))
     ap.add_argument("--out", type=Path, default=Path("eval/report.md"))
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--base-url", default="http://127.0.0.1:11434/v1")
     args = ap.parse_args()
 
     client = OpenAI(base_url=args.base_url, api_key="ollama")
-    known = known_controls(args.catalog) if args.kind == "gov" else set()
     rows = [json.loads(l) for l in args.eval.read_text(encoding="utf-8").splitlines() if l.strip()]
     rows = rows[: args.limit] if args.limit else rows
-    check = (lambda t: check_gov(t, known)) if args.kind == "gov" else check_dev
 
     models = (args.base, args.tuned)
     answers: dict[str, list[str]] = {}
@@ -112,7 +87,7 @@ def main() -> None:
         md.append(f"## {i + 1}. {prompt[:120]}\n")
         for model in models:
             answer = answers[model][i]
-            scores = check(answer)
+            scores = check_dev(answer)
             for k, v in scores.items():
                 totals[model][k] = totals[model].get(k, 0) + (len(v) if isinstance(v, list) else v)
             md += [f"### {model}\n", f"`{json.dumps(scores)}`\n", answer, ""]
