@@ -746,6 +746,10 @@ def personas_cmd(r: Runner, args: argparse.Namespace) -> int:
         return 0
     state = require_stack()
     build_personas(r, state)
+    key = api_key(interactive=False)
+    if key and not r.dry_run:
+        # New personas get the same Open WebUI settings as the rest, web search on by default included.
+        return configure_webui(r, check_key(r, key), state)
     return 0
 
 
@@ -1310,7 +1314,8 @@ def admin_config(auth: dict[str, str], **changes: object) -> None:
     http_json(f"{WEBUI}/auths/admin/config", cfg, headers=auth)
 
 
-def upsert_model(auth: dict[str, str], mid: str, name: str, *, active: bool | None = None) -> None:
+def upsert_model(auth: dict[str, str], mid: str, name: str, *, active: bool | None = None,
+                 features: tuple[str, ...] = ()) -> None:
     """Create or update Open WebUI's settings entry for a model, keeping what is already there."""
     try:
         model = http_json(f"{WEBUI}/models/model?id={urllib.parse.quote(mid)}", headers=auth)
@@ -1319,6 +1324,10 @@ def upsert_model(auth: dict[str, str], mid: str, name: str, *, active: bool | No
             raise
         model = None
     meta = dict((model or {}).get("meta") or {})  # type: ignore[union-attr]
+    if features:
+        # Capability lets the model use the feature; Default Features turns it on in every new chat.
+        meta["capabilities"] = {**(meta.get("capabilities") or {}), **{f: True for f in features}}
+        meta["defaultFeatureIds"] = sorted(set(meta.get("defaultFeatureIds") or []) | set(features))
     form = {"id": mid, "base_model_id": (model or {}).get("base_model_id"),  # type: ignore[union-attr]
             "name": (model or {}).get("name") or name, "meta": meta or {"description": name},  # type: ignore[union-attr]
             "params": (model or {}).get("params") or {},  # type: ignore[union-attr]
@@ -1504,6 +1513,11 @@ def configure_webui(r: Runner, auth: dict[str, str], state: State) -> int:
         cfg["DEFAULT_MODELS"] = f"{DEFAULT_PERSONA}:latest"
         http_json(f"{WEBUI}/configs/models", cfg, headers=auth)
 
+    def search_default() -> None:
+        # The model gets the search_web and fetch_url tools in every new chat and decides when to use them.
+        for persona in state.personas or [DEFAULT_PERSONA]:
+            upsert_model(auth, f"{persona}:latest", persona, features=("web_search",))
+
     def hide_embedding() -> None:
         upsert_model(auth, f"{EMBED_MODEL}:latest", EMBED_MODEL, active=False)
 
@@ -1514,6 +1528,7 @@ def configure_webui(r: Runner, auth: dict[str, str], state: State) -> int:
                       ("web search through SearXNG", web),
                       (f"background tasks on {TASK_MODEL} (CPU)", tasks),
                       (f"default model {DEFAULT_PERSONA}", default_model),
+                      (f"web search on by default for {', '.join(state.personas or [DEFAULT_PERSONA])}", search_default),
                       (f"{EMBED_MODEL} hidden from the model list", hide_embedding),
                       ("context guard on for every model, so long chats keep room to answer", guard)):
         try:
