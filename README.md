@@ -49,6 +49,10 @@ Rebuild after adding or editing a persona.
 ./seclm_stack.py personas
 ```
 
+## Knowledge bases
+
+A knowledge base is a set of your own documents that a persona can search before it answers. None ships with the stack. Create one in Open WebUI under Workspace > Knowledge and upload the documents. Attach it to a persona under Workspace > Models so every chat with that persona can search it, or type `#` in a chat to use it in that conversation only.
+
 ## Day to day
 
 ```bash

@@ -45,7 +45,6 @@ import getpass
 import ipaddress
 import json
 import logging
-import mimetypes
 import os
 import re
 import secrets
@@ -57,9 +56,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
-import xml.etree.ElementTree as ET
-import zipfile
 from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
@@ -103,44 +99,12 @@ MIN_DISK_GIB = 60
 
 NVIDIA_KEYRING = "/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg"
 NVIDIA_LIST = "/etc/apt/sources.list.d/nvidia-container-toolkit.list"
-OSCAL_URL = ("https://raw.githubusercontent.com/usnistgov/oscal-content/main/"
-             "nist.gov/SP800-53/rev5/json/NIST_SP-800-53_rev5_catalog.json")
 
 ROOT = Path.home() / "seclm"
 STACK = ROOT / "stack"
 STATE_FILE = STACK / "setup.json"
-NIST_DIR = ROOT / "data" / "raw" / "nist-800-53"
-CSF_DIR = ROOT / "data" / "raw" / "nist-csf-2.0"
-UFC_DIR = ROOT / "data" / "raw" / "ufc"
-# Licensed standards cannot be downloaded or committed (EN 50600, ISO/IEC 27001 and 27002,
-# PCI DSS). Drop the purchased or licensed copies here and 'knowledge' loads them.
-LICENSED_DIR = ROOT / "frameworks"
-UPLOAD_TYPES = {".md", ".txt", ".pdf", ".docx"}
-KB_NAME = "Frameworks"
-KNOWLEDGE_PERSONAS: tuple[str, ...] = ()   # personas the Frameworks base is attached to
 DEFAULT_PERSONA = "sec-dev"                                # default model for new chats
 SEARCH_ENGINES = ("google", "bing", "duckduckgo", "brave", "wikipedia")
-# NIST CSF 2.0 Core with informative references. The path says json but NIST serves an XLSX.
-CSF_URL = "https://csrc.nist.gov/extensions/nudp/services/json/csf/download?olirids=all"
-UFC_BASES = ("https://nibs-s3-wbdg3-production.s3.us-east-1.amazonaws.com/FFC/DOD/UFC/",
-             "https://legacy.wbdg.org/FFC/DOD/UFC/")
-# Security engineering criteria behind the physical report findings. File names from the WBDG
-# UFC status list (December 2026). The two 2026 UFS file names marked (*) follow the WBDG
-# pattern but were not confirmed; if a download fails the script names the document to fetch.
-UFC_DOCS = (
-    ("ufc_4_010_01_2018_c3.pdf", "UFC 4-010-01 DoD Minimum Antiterrorism Standards for Buildings, Change 3"),
-    ("ufc_4_010_06_2023.pdf", "UFC 4-010-06 Cybersecurity of Facility-Related Control Systems"),
-    ("ufc_4_020_01_2008.pdf", "UFC 4-020-01 DoD Security Engineering Facilities Planning Manual"),
-    ("ufc_4_021_02_2025.pdf", "UFC 4-021-02 Electronic Security Systems"),
-    ("ufs_4_021_02_2026.pdf", "UFS 4-021-02 Electronic Security Systems (*)"),
-    ("ufc_4_022_01_2017.pdf", "UFC 4-022-01 Entry Control Facilities / Access Control Points"),
-    ("ufc_4_022_02_2009_c1.pdf", "UFC 4-022-02 Selection and Application of Vehicle Barriers, Change 1"),
-    ("ufc_4_022_03_2013.pdf", "UFC 4-022-03 Security Fences and Gates"),
-    ("ufs_4_022_03_2026.pdf", "UFS 4-022-03 Security Fences and Gates (*)"),
-    ("ufs_4_026_01_2026.pdf", "UFS 4-026-01 Design to Resist Forced Entry"),
-    ("ufc_3_530_01_2023_c1.pdf", "UFC 3-530-01 Interior and Exterior Lighting Systems, Change 1"),
-)
-KB_LOG = ROOT / "data" / "kb_upload_log.json"
 # Persona files live beside the script in personas/, tracked in this repository.
 # SECLM_PERSONAS points elsewhere.
 PERSONA_DIR = Path(os.environ.get("SECLM_PERSONAS") or Path(__file__).resolve().parent / "personas")
@@ -938,7 +902,7 @@ def render_stack(state: State) -> str:
         "      - ENABLE_VERSION_UPDATE_CHECK=false",
         # Background jobs (titles, tags, follow-ups, search queries) run on the CPU Ollama.
         f"      - TASK_MODEL={TASK_MODEL}",
-        # The script's settings and knowledge steps use an API key. Open WebUI 0.14 ships with keys off.
+        # The script's settings step uses an API key. Open WebUI 0.14 ships with keys off.
         "      - ENABLE_API_KEYS=true",
         # One file read, tool result or fetched page may use about 30% of the model's context.
         # Open WebUI's defaults (100,000 characters) are sized for large cloud models.
@@ -1192,8 +1156,6 @@ def install(r: Runner, args: argparse.Namespace) -> int:
         log.info("Web search ready through SearXNG (%s)", ", ".join(SEARCH_ENGINES))
     else:
         log.warning("Open WebUI cannot reach SearXNG yet. Check 'docker logs searxng'.")
-    if not args.skip_frameworks:
-        fetch_frameworks(r)
     served = (not args.no_serve) and ts_serve(r, [str(UI_PORT)], 443, "Open WebUI")
     print(f"""
 Stack ready.
@@ -1205,8 +1167,6 @@ Next
      Settings > Profile > API keys > Show > Create new secret key, then the copy icon.
   3. ./seclm_stack.py configure   (paste the key; closes sign-up and applies the settings)
 Optional
-  Licensed standards (EN 50600, ISO/IEC 27001, PCI DSS) in {LICENSED_DIR}, then
-  ./seclm_stack.py knowledge  loads them with the public frameworks.
   ./seclm_stack.py acl  prints a tailnet policy that limits who reaches the interface.
 """)
     return 0
@@ -1300,29 +1260,8 @@ def lock_signup(r: Runner, _args: argparse.Namespace) -> int:
     admin_config(check_key(r, api_key() or ""), ENABLE_SIGNUP=False)
     state.signup = False
     state.save(r)
-    log.info("Sign-up closed. Only existing accounts can log in. 'configure' and 'knowledge' also do this.")
+    log.info("Sign-up closed. Only existing accounts can log in. 'configure' also does this.")
     return 0
-
-
-def multipart(path: Path) -> tuple[bytes, str]:
-    boundary = uuid.uuid4().hex
-    ctype = "text/markdown" if path.suffix == ".md" else (mimetypes.guess_type(path.name)[0] or "application/octet-stream")
-    head = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{path.name}\"\r\n"
-            f"Content-Type: {ctype}\r\n\r\n").encode()
-    return head + path.read_bytes() + f"\r\n--{boundary}--\r\n".encode(), f"multipart/form-data; boundary={boundary}"
-
-
-def knowledge_files() -> list[Path]:
-    """Everything that belongs in the Frameworks knowledge base, in a stable order."""
-    files = sorted(NIST_DIR.glob("*.md")) + sorted(CSF_DIR.glob("*.md")) + sorted(UFC_DIR.glob("*.pdf"))
-    if LICENSED_DIR.is_dir():
-        files += sorted(f for f in LICENSED_DIR.rglob("*")
-                        if f.is_file() and f.suffix.lower() in UPLOAD_TYPES and f.name != "README.txt")
-    return files
-
-
-def upload_key(path: Path) -> str:
-    return f"{path.parent.name}/{path.name}"
 
 
 WEBUI = f"http://127.0.0.1:{UI_PORT}/api/v1"
@@ -1371,8 +1310,7 @@ def admin_config(auth: dict[str, str], **changes: object) -> None:
     http_json(f"{WEBUI}/auths/admin/config", cfg, headers=auth)
 
 
-def upsert_model(auth: dict[str, str], mid: str, name: str, *, knowledge: dict | None = None,
-                 active: bool | None = None) -> None:
+def upsert_model(auth: dict[str, str], mid: str, name: str, *, active: bool | None = None) -> None:
     """Create or update Open WebUI's settings entry for a model, keeping what is already there."""
     try:
         model = http_json(f"{WEBUI}/models/model?id={urllib.parse.quote(mid)}", headers=auth)
@@ -1381,8 +1319,6 @@ def upsert_model(auth: dict[str, str], mid: str, name: str, *, knowledge: dict |
             raise
         model = None
     meta = dict((model or {}).get("meta") or {})  # type: ignore[union-attr]
-    if knowledge:
-        meta["knowledge"] = [k for k in meta.get("knowledge") or [] if k.get("id") != knowledge["id"]] + [knowledge]
     form = {"id": mid, "base_model_id": (model or {}).get("base_model_id"),  # type: ignore[union-attr]
             "name": (model or {}).get("name") or name, "meta": meta or {"description": name},  # type: ignore[union-attr]
             "params": (model or {}).get("params") or {},  # type: ignore[union-attr]
@@ -1536,11 +1472,11 @@ def install_guard(auth: dict[str, str], state: State) -> None:
         http_json(f"{WEBUI}/functions/id/{CONTEXT_GUARD_ID}/toggle/global", {}, headers=auth)
 
 
-def configure_webui(r: Runner, auth: dict[str, str], state: State, kb_name: str = KB_NAME) -> int:
+def configure_webui(r: Runner, auth: dict[str, str], state: State) -> int:
     """Apply the settings Open WebUI keeps in its database. Environment values only seed a new install."""
     if r.dry_run:
         log.info("[dry-run] apply Open WebUI settings: default model, task model, tool limits, web search, "
-                 "knowledge, context guard")
+                 "context guard")
         return 0
     cap = tool_cap(state.ctx)
     steps: list[tuple[str, object]] = []
@@ -1568,16 +1504,6 @@ def configure_webui(r: Runner, auth: dict[str, str], state: State, kb_name: str 
         cfg["DEFAULT_MODELS"] = f"{DEFAULT_PERSONA}:latest"
         http_json(f"{WEBUI}/configs/models", cfg, headers=auth)
 
-    def knowledge() -> None:
-        listing = http_json(f"{WEBUI}/knowledge/", headers=auth)
-        items = listing.get("items", []) if isinstance(listing, dict) else listing
-        kb = next((k for k in items if k.get("name") == kb_name), None)
-        if not kb:
-            raise LookupError(f"no knowledge base named {kb_name} yet")
-        for persona in KNOWLEDGE_PERSONAS:
-            upsert_model(auth, f"{persona}:latest", persona,
-                         knowledge={"id": kb["id"], "name": kb_name, "type": "collection"})
-
     def hide_embedding() -> None:
         upsert_model(auth, f"{EMBED_MODEL}:latest", EMBED_MODEL, active=False)
 
@@ -1588,8 +1514,6 @@ def configure_webui(r: Runner, auth: dict[str, str], state: State, kb_name: str 
                       ("web search through SearXNG", web),
                       (f"background tasks on {TASK_MODEL} (CPU)", tasks),
                       (f"default model {DEFAULT_PERSONA}", default_model),
-                      *([(f"knowledge base {kb_name} attached to {', '.join(KNOWLEDGE_PERSONAS)}", knowledge)]
-                        if KNOWLEDGE_PERSONAS else []),
                       (f"{EMBED_MODEL} hidden from the model list", hide_embedding),
                       ("context guard on for every model, so long chats keep room to answer", guard)):
         try:
@@ -1606,59 +1530,6 @@ def configure(r: Runner, _args: argparse.Namespace) -> int:
     state = require_stack()
     key = api_key()
     return configure_webui(r, check_key(r, key or ""), state)
-
-
-def knowledge(r: Runner, args: argparse.Namespace) -> int:
-    state = require_stack()
-    files = knowledge_files()
-    if not files:
-        raise SystemExit("No framework files found. Run 'frameworks' first.")
-    if r.dry_run:
-        log.info("[dry-run] load %d files into knowledge base '%s'%s, then apply the settings", len(files),
-                 args.name, f", attach it to {', '.join(KNOWLEDGE_PERSONAS)}" if KNOWLEDGE_PERSONAS else "")
-        return 0
-    base = WEBUI
-    auth = check_key(r, api_key() or "")
-    listing = http_json(f"{base}/knowledge/", headers=auth)
-    items = listing.get("items", []) if isinstance(listing, dict) else listing
-    kb = next((k for k in items if k.get("name") == args.name), None)
-    if kb is None:
-        kb = http_json(f"{base}/knowledge/create", {"name": args.name, "description":
-                       "NIST SP 800-53 Rev. 5, NIST CSF 2.0, UFC security engineering criteria "
-                       "and licensed standards"}, headers=auth)
-        log.info("Created knowledge base '%s'", args.name)
-    kb_id = kb["id"]  # type: ignore[index]
-    done: set[str] = set(json.loads(KB_LOG.read_text())) if KB_LOG.exists() else set()
-    todo = [f for f in files if upload_key(f) not in done]
-    log.info("%d files to upload, %d already done", len(todo), len(done))
-    failures = 0
-    for i, path in enumerate(todo, 1):
-        body, ctype = multipart(path)
-        req = urllib.request.Request(f"{base}/files/", data=body, method="POST",
-                                     headers={**auth, "Content-Type": ctype, "Accept": "application/json"})
-        try:
-            with urllib.request.urlopen(req, timeout=900) as resp:
-                file_id = json.loads(resp.read())["id"]
-            for attempt in range(6):   # embedding may still be running; retry the add
-                try:
-                    http_json(f"{base}/knowledge/{kb_id}/file/add", {"file_id": file_id},
-                              headers=auth, timeout=900)
-                    break
-                except urllib.error.HTTPError as exc:
-                    if attempt == 5 or exc.code not in (400, 409, 425, 500):
-                        raise
-                    time.sleep(2 * (attempt + 1))
-            done.add(upload_key(path))
-        except (urllib.error.URLError, KeyError, json.JSONDecodeError) as exc:
-            failures += 1
-            log.warning("Failed %s: %s", upload_key(path), exc)
-        if i % 50 == 0 or i == len(todo):
-            KB_LOG.write_text(json.dumps(sorted(done)))
-            log.info("  %d/%d uploaded", i, len(todo))
-    log.info("Knowledge base '%s' holds %d files, %d failures. Re-run to retry failures.",
-             args.name, len(done), failures)
-    failures += configure_webui(r, auth, state, args.name)
-    return 1 if failures else 0
 
 
 def backup_volume(r: Runner, dest: Path, name: str) -> Path:
@@ -1681,210 +1552,6 @@ def backup(r: Runner, _args: argparse.Namespace) -> int:
     require_stack()
     backup_volume(r, ROOT / "backups", f"open-webui-{date.today().isoformat()}.tgz")
     return 0
-
-
-# ---------------------------------------------------------------- NIST split
-PARAM = re.compile(r"\{\{\s*insert: param,\s*[^}]+\}\}")
-
-
-def _short(cid: str) -> str:
-    return re.sub(r"\(0*(\d+)\)", r"(\1)", re.sub(r"-0*(\d+)", r"-\1", cid))
-
-
-def _label(obj: dict) -> str:
-    return next((p["value"] for p in obj.get("props", []) if p["name"] == "label"), obj["id"].upper())
-
-
-def _prose(parts: list | None, depth: int = 0) -> list[str]:
-    lines: list[str] = []
-    for part in parts or []:
-        text = PARAM.sub("[organization-defined value]", part.get("prose", ""))
-        lbl = next((p["value"] for p in part.get("props", []) if p["name"] == "label"), "")
-        if text or lbl:
-            lines.append("  " * max(depth - 1, 0) + f"{lbl} {text}".strip())
-        lines.extend(_prose(part.get("parts"), depth + 1))
-    return lines
-
-
-def _emit(ctrl: dict, family: str, outdir: Path) -> int:
-    if any(p["name"] == "status" and p["value"] == "withdrawn" for p in ctrl.get("props", [])):
-        return 0
-    cid = _label(ctrl)
-    parts = ctrl.get("parts", [])
-    body = [f"# {_short(cid)} {ctrl['title']}", f"Also cited as: {cid}", f"Family: {family}", "", "## Control"]
-    body += _prose([p for p in parts if p["name"] == "statement"])
-    guidance = [PARAM.sub("[organization-defined value]", p.get("prose", "")) for p in parts if p["name"] == "guidance"]
-    if guidance:
-        body += ["", "## Discussion", *guidance]
-    (outdir / (_short(cid).replace("(", "_").replace(")", "") + ".md")).write_text("\n".join(body) + "\n")
-    return 1 + sum(_emit(e, family, outdir) for e in ctrl.get("controls", []))
-
-
-def download(url: str, dest: Path, timeout: int = 300) -> bool:
-    """Fetch url to dest through a temporary file. Returns False instead of raising."""
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (seclm_stack framework fetch)"})
-    tmp = dest.with_suffix(dest.suffix + ".part")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp, tmp.open("wb") as out:
-            shutil.copyfileobj(resp, out)
-        if tmp.stat().st_size == 0:
-            raise OSError("empty response")
-        tmp.replace(dest)
-        return True
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
-        log.debug("Download of %s failed: %s", url, exc)
-        tmp.unlink(missing_ok=True)
-        return False
-
-
-def xlsx_rows(path: Path) -> list[list[str]]:
-    """Every non-empty row of every sheet in an XLSX file, as cell text in column order."""
-    m = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
-    rows: list[list[str]] = []
-    with zipfile.ZipFile(path) as z:
-        names = z.namelist()
-        shared: list[str] = []
-        if "xl/sharedStrings.xml" in names:
-            for si in ET.fromstring(z.read("xl/sharedStrings.xml")).iter(f"{m}si"):
-                shared.append("".join(t.text or "" for t in si.iter(f"{m}t")))
-        sheets = sorted((n for n in names if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)),
-                        key=lambda n: int(re.findall(r"\d+", n)[-1]))
-        for name in sheets:
-            for row in ET.fromstring(z.read(name)).iter(f"{m}row"):
-                cells: list[tuple[str, str]] = []
-                for c in row.iter(f"{m}c"):
-                    col = re.match(r"[A-Z]*", c.get("r", "")).group(0)  # type: ignore[union-attr]
-                    v = c.find(f"{m}v")
-                    if c.get("t") == "s" and v is not None and v.text:
-                        text = shared[int(v.text)]
-                    elif c.get("t") == "inlineStr":
-                        text = "".join(t.text or "" for t in c.iter(f"{m}t"))
-                    else:
-                        text = v.text if v is not None and v.text else ""
-                    if text.strip():
-                        cells.append((col, text.strip()))
-                cells.sort(key=lambda kv: (len(kv[0]), kv[0]))
-                if cells:
-                    rows.append([t for _, t in cells])
-    return rows
-
-
-CSF_SUB = re.compile(r"^([A-Z]{2}\.[A-Z]{2}-\d{2})\s*:?\s*(.*)$", re.S)
-CSF_CAT = re.compile(r"\(([A-Z]{2}\.[A-Z]{2})\)")
-CSF_FUNC = re.compile(r"^[A-Z ]+\(([A-Z]{2})\)")
-
-
-def csf_split(xlsx: Path, outdir: Path) -> int:
-    """Write one markdown file per CSF 2.0 subcategory. Withdrawn CSF 1.1 elements are skipped."""
-    subs: dict[str, dict] = {}
-    function = category = ""
-    current: str | None = None
-    for row in xlsx_rows(xlsx):
-        hit = next((CSF_SUB.match(c) for c in row if CSF_SUB.match(c)), None)
-        for cell in row:
-            if CSF_SUB.match(cell):
-                continue
-            if CSF_FUNC.match(cell):
-                function, current = cell, None
-            elif CSF_CAT.search(cell) and not cell.startswith("Ex"):
-                category, current = cell, None
-        if hit:
-            sid, text = hit.group(1), " ".join(hit.group(2).split())
-            if "withdrawn" in text.lower()[:60]:
-                current = None
-                continue
-            current = sid
-            entry = subs.setdefault(sid, {"text": text, "function": function, "category": category,
-                                          "examples": [], "refs": []})
-        elif current is None:
-            continue
-        else:
-            entry = subs[current]
-        for cell in row:
-            if CSF_SUB.match(cell) or cell in (function, category):
-                continue
-            target = entry["examples"] if re.match(r"^Ex\d+\s*:", cell) else entry["refs"]
-            for line in (x.strip() for x in cell.splitlines()):
-                if line and line not in target:
-                    target.append(line)
-    outdir.mkdir(parents=True, exist_ok=True)
-    for sid, e in subs.items():
-        body = [f"# NIST CSF 2.0 {sid}", f"Function: {e['function']}", f"Category: {e['category']}",
-                "", "## Subcategory", f"{sid} {e['text']}"]
-        if e["examples"]:
-            body += ["", "## Implementation Examples", *[f"- {x}" for x in e["examples"]]]
-        if e["refs"]:
-            body += ["", "## Informative References", *[f"- {x}" for x in e["refs"]]]
-        (outdir / f"{sid.replace('.', '_')}.md").write_text("\n".join(body) + "\n")
-    return len(subs)
-
-
-def fetch_frameworks(r: Runner) -> int:
-    """Download and prepare the public framework sources. Failures are reported, not fatal."""
-    if r.dry_run:
-        log.info("[dry-run] fetch NIST SP 800-53, NIST CSF 2.0 and %d UFC documents into %s",
-                 len(UFC_DOCS), ROOT / "data" / "raw")
-        log.info("[dry-run] create %s for licensed standards", LICENSED_DIR)
-        return 0
-    missing: list[str] = []
-    try:
-        nist_split(r)
-    except (urllib.error.URLError, OSError, ValueError, KeyError) as exc:
-        missing.append(f"NIST SP 800-53 Rev. 5 OSCAL catalog ({exc})")
-    csf_src = ROOT / "data" / "nist_csf_2.0_core.xlsx"
-    if csf_src.exists() or download(CSF_URL, csf_src):
-        try:
-            count = csf_split(csf_src, CSF_DIR)
-            log.info("Wrote %d CSF 2.0 subcategory files to %s", count, CSF_DIR)
-            if count < 100:
-                log.warning("Expected about 106 CSF 2.0 subcategories, found %d. Check %s.", count, csf_src)
-        except (zipfile.BadZipFile, ET.ParseError, KeyError, ValueError) as exc:
-            csf_src.unlink(missing_ok=True)
-            missing.append(f"NIST CSF 2.0 Core, could not be read ({exc})")
-    else:
-        missing.append(f"NIST CSF 2.0 Core from {CSF_URL}")
-    UFC_DIR.mkdir(parents=True, exist_ok=True)
-    got = 0
-    for name, title in UFC_DOCS:
-        dest = UFC_DIR / name
-        if dest.exists() or any(download(b + name, dest) for b in UFC_BASES):
-            got += 1
-        else:
-            missing.append(f"{title}  (wbdg.org, save as {dest})")
-    log.info("UFC documents present: %d of %d in %s", got, len(UFC_DOCS), UFC_DIR)
-    LICENSED_DIR.mkdir(parents=True, exist_ok=True)
-    readme = LICENSED_DIR / "README.txt"
-    if not readme.exists():
-        readme.write_text("Licensed standards go here: EN 50600 parts, ISO/IEC 27001:2022 and 27002:2022,\n"
-                          "PCI DSS v4.0.1. PDF, DOCX, MD or TXT. Run './seclm_stack.py knowledge' after\n"
-                          "adding files. Their licenses forbid redistribution, so keep them out of git.\n")
-    licensed = [f for f in LICENSED_DIR.rglob("*") if f.is_file() and f.suffix.lower() in UPLOAD_TYPES
-                and f.name != "README.txt"]
-    log.info("Licensed standards in %s: %d file(s)", LICENSED_DIR, len(licensed))
-    if missing:
-        log.warning("These sources could not be fetched and are not in the knowledge base yet:\n  %s",
-                    "\n  ".join(missing))
-    return len(missing)
-
-
-def frameworks(r: Runner, _args: argparse.Namespace) -> int:
-    return 1 if fetch_frameworks(r) else 0
-
-
-def nist_split(r: Runner) -> None:
-    src = ROOT / "data" / "NIST_SP-800-53_rev5_catalog.json"
-    if r.dry_run:
-        log.info("[dry-run] download %s and split into %s", OSCAL_URL, NIST_DIR)
-        return
-    if not src.exists():
-        log.info("Downloading the NIST SP 800-53 Rev. 5 OSCAL catalog")
-        src.parent.mkdir(parents=True, exist_ok=True)
-        if not download(OSCAL_URL, src):
-            raise OSError(f"download from {OSCAL_URL} failed")
-    NIST_DIR.mkdir(parents=True, exist_ok=True)
-    catalog = json.loads(src.read_text())["catalog"]
-    total = sum(_emit(c, g["title"], NIST_DIR) for g in catalog["groups"] for c in g.get("controls", []))
-    log.info("Wrote %d control files to %s", total, NIST_DIR)
 
 
 # ---------------------------------------------------------------- tailnet policy
@@ -2098,10 +1765,12 @@ def uninstall(r: Runner, args: argparse.Namespace) -> int:
     if ROOT.exists():
         lines.append(f"Directory           {ROOT}  {human(dir_size(ROOT))}"
                      + ("  kept (--keep-data)" if args.keep_data else ""))
-        licensed = [f for f in LICENSED_DIR.rglob("*") if f.is_file() and f.name != "README.txt"] \
-            if LICENSED_DIR.is_dir() else []
+        # Older versions kept purchased standards here for the Frameworks knowledge base.
+        licensed_dir = ROOT / "frameworks"
+        licensed = [f for f in licensed_dir.rglob("*") if f.is_file() and f.name != "README.txt"] \
+            if licensed_dir.is_dir() else []
         if licensed and not args.keep_data:
-            lines.append(f"Includes            {len(licensed)} licensed standard file(s) in {LICENSED_DIR}. "
+            lines.append(f"Includes            {len(licensed)} licensed standard file(s) in {licensed_dir}. "
                          "Copy them out first if you have no other copy.")
     if args.purge_hf_cache and HF_CACHE.exists():
         lines.append(f"Hugging Face cache  {HF_CACHE}  {human(dir_size(HF_CACHE))}")
@@ -2359,7 +2028,6 @@ def main() -> int:
     p.add_argument("--ctx", type=int, help="fixed context length (default: the largest that fits on the GPU)")
     p.add_argument("--upgrade", action="store_true", help="re-pull image tags and re-pin digests")
     p.add_argument("--skip-models", action="store_true", help="do not pull models or build personas")
-    p.add_argument("--skip-frameworks", action="store_true", help="do not download the framework sources")
     p.add_argument("--no-serve", action="store_true", help="do not run tailscale serve")
     p.add_argument("--reboot", action="store_true", help="reboot automatically after a driver repair")
     p.set_defaults(func=install)
@@ -2370,10 +2038,6 @@ def main() -> int:
 
     top.add_parser("configure", help="apply Open WebUI settings: sign-up, limits, task model, search, "
                    "default model").set_defaults(func=configure)
-    p = top.add_parser("knowledge", help="load the Frameworks knowledge base, then apply the settings")
-    p.add_argument("--name", default=KB_NAME)
-    p.set_defaults(func=knowledge)
-    top.add_parser("frameworks", help="download NIST 800-53, CSF 2.0 and UFC sources again").set_defaults(func=frameworks)
     top.add_parser("lock-signup", help="close Open WebUI sign-up").set_defaults(func=lock_signup)
     top.add_parser("backup", help="tar the open-webui volume into ~/seclm/backups").set_defaults(func=backup)
 
