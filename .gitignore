@@ -1,0 +1,35 @@
+# Secrets and per-host state. These live in ~/seclm on each host and never belong here.
+.env
+*.env
+setup.json
+api_key*
+*.key
+
+# Client-derived material. Scrubbed or not, it stays out of version control.
+scrub_terms.txt
+data/
+*.jsonl
+kb_upload_log.json
+backups/
+*.tgz
+
+# Model weights and training output
+*.gguf
+*.safetensors
+*.bin
+*.pt
+train/runs/
+checkpoints/
+exports/
+lora/
+
+# Evaluation reports quote model output on our prompts
+eval/*.md
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.venv-*/
+.ruff_cache/
+

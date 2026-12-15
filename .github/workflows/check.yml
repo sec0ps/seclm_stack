@@ -1,0 +1,33 @@
+name: check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: Compile
+        run: python -m compileall -q .
+      - name: Ruff (syntax errors and pyflakes)
+        run: |
+          pip install ruff
+          ruff check --select E9,F .
+      - name: Installer help and dry run parse
+        run: |
+          python seclm_stack.py --help
+          python seclm_stack.py install --help
+          python seclm_stack.py status --help
+          python seclm_stack.py personas --list
+      - name: Scripts are executable from a fresh clone
+        run: |
+          ./seclm_stack.py --help > /dev/null
+          for f in training/*.py eval/*.py tools/*.py; do test -x "$f" || { echo "$f is not executable"; exit 1; }; done
