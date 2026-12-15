@@ -1,6 +1,6 @@
 # seclm_stack
 
-Builds a private large language model (LLM) chat stack on one Ubuntu machine with an NVIDIA GPU.
+Builds a private large language model (LLM) chat stack on one Ubuntu machine with an NVIDIA GPU. This is meant for educational purposes.
 
 | Service | Runs |
 | --- | --- |
