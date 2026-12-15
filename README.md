@@ -62,11 +62,3 @@ Rebuild after adding or editing a persona.
 ```
 
 Never run `docker compose down -v`. It deletes the models, chats and knowledge bases.
-
-## Optional
-
-- `knowledge` loads NIST SP 800-53, NIST CSF 2.0 and UFC documents into a Frameworks knowledge base. Put licensed standards you own in `~/seclm/frameworks` first.
-- `acl` prints a tailnet policy that limits who can reach the chat interface.
-- `training/` and `eval/` hold LoRA fine-tuning and evaluation scripts.
-- With 64 GB of system RAM, `moe` adds Qwen3.6-35B-A3B through llama.cpp.
-- Installs from the older two-host version: run `uninstall` on each host, then `install` on one.
