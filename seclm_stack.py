@@ -1315,7 +1315,7 @@ def admin_config(auth: dict[str, str], **changes: object) -> None:
 
 
 def upsert_model(auth: dict[str, str], mid: str, name: str, *, active: bool | None = None,
-                 features: tuple[str, ...] = ()) -> None:
+                 features: tuple[str, ...] = (), builtin_off: tuple[str, ...] = ()) -> None:
     """Create or update Open WebUI's settings entry for a model, keeping what is already there."""
     try:
         model = http_json(f"{WEBUI}/models/model?id={urllib.parse.quote(mid)}", headers=auth)
@@ -1328,12 +1328,19 @@ def upsert_model(auth: dict[str, str], mid: str, name: str, *, active: bool | No
         # Capability lets the model use the feature; Default Features turns it on in every new chat.
         meta["capabilities"] = {**(meta.get("capabilities") or {}), **{f: True for f in features}}
         meta["defaultFeatureIds"] = sorted(set(meta.get("defaultFeatureIds") or []) | set(features))
+    if builtin_off:
+        # Open WebUI stores the model editor's Builtin Tools switches here; a missing key means on.
+        meta["builtinTools"] = {**(meta.get("builtinTools") or {}), **{k: False for k in builtin_off}}
     form = {"id": mid, "base_model_id": (model or {}).get("base_model_id"),  # type: ignore[union-attr]
             "name": (model or {}).get("name") or name, "meta": meta or {"description": name},  # type: ignore[union-attr]
             "params": (model or {}).get("params") or {},  # type: ignore[union-attr]
             "is_active": (model or {}).get("is_active", True) if active is None else active}  # type: ignore[union-attr]
     http_json(f"{WEBUI}/models/{'model/update' if model else 'create'}", form, headers=auth)
 
+
+# Builtin Tools the personas never get. A 9B model offered create_tool tries to save the script it
+# was asked for as an Open WebUI tool, fails on the tool id and answers with nothing.
+PERSONA_BUILTIN_OFF = ("tools", "models")  # Tool Creation, Model Creation
 
 CONTEXT_GUARD_ID = "context_guard"
 CONTEXT_GUARD = """\
@@ -1516,7 +1523,8 @@ def configure_webui(r: Runner, auth: dict[str, str], state: State) -> int:
     def search_default() -> None:
         # The model gets the search_web and fetch_url tools in every new chat and decides when to use them.
         for persona in state.personas or [DEFAULT_PERSONA]:
-            upsert_model(auth, f"{persona}:latest", persona, features=("web_search",))
+            upsert_model(auth, f"{persona}:latest", persona, features=("web_search",),
+                         builtin_off=PERSONA_BUILTIN_OFF)
 
     def hide_embedding() -> None:
         upsert_model(auth, f"{EMBED_MODEL}:latest", EMBED_MODEL, active=False)
@@ -1528,7 +1536,8 @@ def configure_webui(r: Runner, auth: dict[str, str], state: State) -> int:
                       ("web search through SearXNG", web),
                       (f"background tasks on {TASK_MODEL} (CPU)", tasks),
                       (f"default model {DEFAULT_PERSONA}", default_model),
-                      (f"web search on by default for {', '.join(state.personas or [DEFAULT_PERSONA])}", search_default),
+                      (f"web search on, tool and model creation off for {', '.join(state.personas or [DEFAULT_PERSONA])}",
+                       search_default),
                       (f"{EMBED_MODEL} hidden from the model list", hide_embedding),
                       ("context guard on for every model, so long chats keep room to answer", guard)):
         try:
